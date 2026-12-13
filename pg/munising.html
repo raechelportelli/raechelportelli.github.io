@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Munising Sanborn Maps: 1897, 1906, 1917</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  html, body, #map { height: 100%; margin: 0; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .panel { background: #fff; padding: 10px 12px; border-radius: 6px; box-shadow: 0 1px 6px rgba(0,0,0,.35); width: 230px; font-size: 13px; line-height: 1.35; }
+  .panel h1 { font-size: 14px; margin: 0 0 8px; }
+  .panel .row { margin: 6px 0; }
+  .panel label { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  .panel input[type=range] { width: 100%; margin: 2px 0 0; }
+  .panel .sw { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+  .panel hr { border: 0; border-top: 1px solid #ddd; margin: 8px 0; }
+  .panel small { color: #555; }
+  .btns button { font: inherit; font-size: 12px; padding: 3px 8px; margin: 2px 2px 0 0; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+// Extents (lat/lon) of the georeferenced sheets available for each year, used so the browser only requests tiles that exist.
+const years = [
+  { id: '1897', color: '#c0392b', bounds: [[46.40782, -86.660824], [46.411114, -86.649582]] },
+  { id: '1906', color: '#2471a3', bounds: [[46.406581, -86.661882], [46.41345, -86.649598]] },
+  { id: '1917', color: '#1e8449', bounds: [[46.406573, -86.659141], [46.413484, -86.649548]] }
+];
+
+const map = L.map('map', { center: [46.4098, -86.6550], zoom: 17, minZoom: 12, maxZoom: 22 });
+
+const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxNativeZoom: 19, maxZoom: 22, attribution: '&copy; OpenStreetMap contributors' });
+const imagery = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+  maxNativeZoom: 19, maxZoom: 22, attribution: 'Imagery &copy; Esri' });
+osm.addTo(map);
+
+const layers = {};
+years.forEach((y, i) => {
+  layers[y.id] = L.tileLayer(`tiles/${y.id}/{z}/{x}/{y}.webp`, {
+    minNativeZoom: 14, maxNativeZoom: 21, maxZoom: 22, bounds: y.bounds, opacity: 1,
+    zIndex: 10 + i, attribution: `Sanborn Fire Insurance Map, Munising, ${y.id}` });
+});
+layers['1906'].addTo(map);   // start with one year visible
+
+// Control panel
+const Panel = L.Control.extend({
+  options: { position: 'topright' },
+  onAdd() {
+    const d = L.DomUtil.create('div', 'panel');
+    L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d);
+    d.innerHTML = '<h1>Munising Sanborn Maps</h1>' +
+      years.slice().reverse().map(y => `
+        <div class="row">
+          <label><input type="checkbox" data-y="${y.id}" ${y.id === '1906' ? 'checked' : ''}>
+            <span class="sw" style="background:${y.color}"></span>${y.id}</label>
+          <input type="range" min="0" max="100" value="100" data-o="${y.id}" aria-label="${y.id} opacity">
+        </div>`).join('') +
+      '<div class="btns"><button data-solo="1897">Only 1897</button><button data-solo="1906">Only 1906</button><button data-solo="1917">Only 1917</button><button data-solo="all">All</button></div>' +
+      '<hr><div class="row"><label style="font-weight:400"><input type="radio" name="bm" value="osm" checked> Street map</label>' +
+      '<label style="font-weight:400"><input type="radio" name="bm" value="img"> Satellite</label></div>' +
+      '<small>Slider sets each year\'s opacity. 1917 draws above 1906, which draws above 1897.</small>';
+    return d;
+  }
+});
+const panel = new Panel().addTo(map);
+const root = panel.getContainer();
+
+function sync(id) {
+  const on = root.querySelector(`[data-y="${id}"]`).checked;
+  if (on && !map.hasLayer(layers[id])) layers[id].addTo(map);
+  if (!on && map.hasLayer(layers[id])) map.removeLayer(layers[id]);
+}
+root.querySelectorAll('[data-y]').forEach(c => c.addEventListener('change', () => sync(c.dataset.y)));
+root.querySelectorAll('[data-o]').forEach(r => r.addEventListener('input', () => layers[r.dataset.o].setOpacity(r.value / 100)));
+root.querySelectorAll('[data-solo]').forEach(b => b.addEventListener('click', () => {
+  years.forEach(y => { root.querySelector(`[data-y="${y.id}"]`).checked = (b.dataset.solo === 'all' || b.dataset.solo === y.id); sync(y.id); });
+}));
+root.querySelectorAll('[name=bm]').forEach(r => r.addEventListener('change', () => {
+  const useImg = r.value === 'img' && r.checked;
+  if (r.checked) { map.removeLayer(useImg ? osm : imagery); (useImg ? imagery : osm).addTo(map).bringToBack(); }
+}));
+
+L.control.scale({ imperial: true, metric: true }).addTo(map);
+</script>
+</body>
+</html>
