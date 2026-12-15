@@ -386,14 +386,15 @@ def clean_mask(pred: np.ndarray, res: float, min_patch_m2: float) -> np.ndarray:
 # Sanborn fire-insurance sheets (colour rule, no training needed)
 # ---------------------------------------------------------------------------
 
-def sanborn_masks(path: str, grid: Grid) -> tuple[np.ndarray, np.ndarray]:
+def sanborn_masks(path: str, grid: Grid) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Built-up from a coloured Sanborn sheet.
 
     Building fills are tinted (yellow, pink, green). Paper, lot lines, and text are
     near-neutral or dark, and the black background is very dark. The rule:
     saturation > 0.12, brightness > 140, and a channel spread > 25. A grid cell is
     built if building fill covers at least SANBORN_MIN_BUILT_SHARE of its sheet area.
-    Returns (built_mask, observed) on the grid.
+    Returns (built_mask, observed, fill_share) on the grid. fill_share is the fraction
+    of each cell covered by building fill, used for area-preserving totals.
     """
     from rasterio.warp import reproject
 
@@ -424,19 +425,30 @@ def sanborn_masks(path: str, grid: Grid) -> tuple[np.ndarray, np.ndarray]:
     observed = (sheet_frac >= 0.5) & grid.inside
     built_share = fill_frac / np.maximum(sheet_frac, 1e-6)
     built = observed & (built_share >= SANBORN_MIN_BUILT_SHARE)
-    return built, observed
+    return built, observed, fill_frac
 
 
 def sanborn_epoch(path: str, grid: Grid):
-    built, observed = sanborn_masks(path, grid)
+    """Binary mask for the grid, plus area totals from fractional cover.
+
+    Binary cells overstate or understate area depending on grid origin, so the reported
+    built-up area is the sum of fill fractions times cell area. This is independent of
+    the cell threshold and of where the grid starts.
+    """
+    built, observed, fill_frac = sanborn_masks(path, grid)
+    cell_ha = grid.res**2 / 1e4
     masks = np.full(grid.shape, NODATA, np.uint8)
     masks[observed] = NOT_BUILT
     masks[built] = BUILT
+    fractional_built_ha = float(fill_frac[grid.inside].sum() * cell_ha)
     metrics = {
         "method": "Sanborn colour rule (no training data)",
-        "observed_ha": round(float(observed.sum() * grid.res**2 / 1e4), 2),
+        "observed_ha": round(float(observed.sum() * cell_ha), 2),
+        "built_ha": round(fractional_built_ha, 3),
+        "built_cells_ha": round(float(built.sum() * cell_ha), 3),
     }
-    print(f"[sanborn] observed {metrics['observed_ha']} ha, built {built.sum() * grid.res**2 / 1e4:.2f} ha")
+    print(f"[sanborn] observed {metrics['observed_ha']} ha, built (area from fill share) "
+          f"{metrics['built_ha']} ha, built (binary cells) {metrics['built_cells_ha']} ha")
     return masks, observed, metrics
 
 
@@ -538,7 +550,7 @@ def write_summary(masks, observed, years, grid, metrics, out: Path) -> None:
     prev_year, prev_built = None, None
     for y in years:
         built = masks[y] == BUILT
-        built_ha = built.sum() * px_ha
+        built_ha = metrics.get(y, {}).get("built_ha", built.sum() * px_ha)
         if base_ha is None:
             base_ha = built_ha
         row = {
