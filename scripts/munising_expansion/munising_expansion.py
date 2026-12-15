@@ -104,17 +104,52 @@ class Grid:
 # Boundary and grid
 # ---------------------------------------------------------------------------
 
-def fetch_tiger_boundary() -> gpd.GeoDataFrame:
-    """City of Munising (place) plus Munising Township (county subdivision), FIPS 26/003."""
-    import pygris
+TIGERWEB = "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/Places_CouSub_ConCity_SubMCD/MapServer"
+TIGER_PLACES_LAYER = 4        # Incorporated Places (2026 vintage)
+TIGER_COUSUB_LAYER = 22       # County Subdivisions (2020 Census vintage)
 
-    city = pygris.places(state="MI", year=2023)
-    city = city[city["NAME"] == "Munising"]
-    township = pygris.county_subdivisions(state="MI", county="003", year=2023)
-    township = township[township["NAME"] == "Munising"]
-    if city.empty or township.empty:
-        raise RuntimeError("TIGER lookup failed. Pass --boundary with a polygon file instead.")
-    geom = unary_union(list(city.to_crs(4326).geometry) + list(township.to_crs(4326).geometry))
+
+def _tiger_features(layer: int, where: str) -> list[dict]:
+    """Query TIGERweb and return features as dicts with WGS84 rings."""
+    import json
+    import urllib.parse
+    import urllib.request
+
+    params = {
+        "where": where,
+        "outFields": "NAME,BASENAME,GEOID",
+        "outSR": "4326",
+        "returnGeometry": "true",
+        "f": "json",
+    }
+    url = f"{TIGERWEB}/{layer}/query?" + urllib.parse.urlencode(params)
+    with urllib.request.urlopen(url, timeout=120) as resp:
+        data = json.load(resp)
+    if "error" in data:
+        raise RuntimeError(f"TIGERweb layer {layer} query failed: {data['error']}")
+    return data.get("features", [])
+
+
+def fetch_tiger_boundary() -> gpd.GeoDataFrame:
+    """City of Munising (place) plus Munising Township (county subdivision).
+
+    Uses the Census TIGERweb REST service. Pass --boundary if this fails.
+    """
+    from shapely.geometry import Polygon
+
+    def to_geom(feature):
+        rings = feature["geometry"]["rings"]
+        polys = [Polygon(r) for r in rings]
+        return unary_union(polys)
+
+    city = _tiger_features(TIGER_PLACES_LAYER, "BASENAME='Munising' AND STATE='26'")
+    twp = _tiger_features(TIGER_COUSUB_LAYER, "BASENAME='Munising' AND STATE='26' AND COUNTY='003'")
+    if not city or not twp:
+        raise RuntimeError(
+            f"TIGERweb lookup returned city={len(city)}, township={len(twp)} features. "
+            "Pass --boundary with a polygon file instead."
+        )
+    geom = unary_union([to_geom(f) for f in city + twp])
     return gpd.GeoDataFrame({"name": ["Munising city and township"]}, geometry=[geom], crs=4326)
 
 
