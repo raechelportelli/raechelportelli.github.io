@@ -131,7 +131,7 @@ def _tiger_features(layer: int, where: str) -> list[dict]:
     return data.get("features", [])
 
 
-def fetch_tiger_boundary() -> gpd.GeoDataFrame:
+def fetch_tiger_boundary(extent: str = "both") -> gpd.GeoDataFrame:
     """City of Munising (place) plus Munising Township (county subdivision).
 
     Uses the Census TIGERweb REST service. Pass --boundary if this fails.
@@ -144,8 +144,10 @@ def fetch_tiger_boundary() -> gpd.GeoDataFrame:
         return unary_union(polys)
 
     city = _tiger_features(TIGER_PLACES_LAYER, "BASENAME='Munising' AND STATE='26'")
-    twp = _tiger_features(TIGER_COUSUB_LAYER, "BASENAME='Munising' AND STATE='26' AND COUNTY='003'")
-    if not city or not twp:
+    twp = []
+    if extent == "both":
+        twp = _tiger_features(TIGER_COUSUB_LAYER, "BASENAME='Munising' AND STATE='26' AND COUNTY='003'")
+    if not city or (extent == "both" and not twp):
         raise RuntimeError(
             f"TIGERweb lookup returned city={len(city)}, township={len(twp)} features. "
             "Pass --boundary with a polygon file instead."
@@ -154,11 +156,12 @@ def fetch_tiger_boundary() -> gpd.GeoDataFrame:
     return gpd.GeoDataFrame({"name": ["Munising city and township"]}, geometry=[geom], crs=4326)
 
 
-def load_boundary(path: str | None) -> gpd.GeoDataFrame:
+def load_boundary(path: str | None, extent: str = "both") -> gpd.GeoDataFrame:
     if path:
         return gpd.read_file(path)
-    print("No --boundary given: downloading City of Munising + Munising Township from TIGER.")
-    return fetch_tiger_boundary()
+    what = "City of Munising" if extent == "city" else "City of Munising + Munising Township"
+    print(f"No --boundary given: downloading {what} from TIGER.")
+    return fetch_tiger_boundary(extent)
 
 
 def make_grid(boundary: gpd.GeoDataFrame, res: float, crs: str) -> Grid:
@@ -629,7 +632,7 @@ def run(args) -> None:
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
 
-    boundary = load_boundary(args.boundary)
+    boundary = load_boundary(args.boundary, args.extent)
     grid = make_grid(boundary, args.resolution, args.crs)
     training = load_samples(args.training, grid.crs) if args.training else None
     validation = load_samples(args.validation, grid.crs) if args.validation else None
@@ -698,7 +701,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="Coloured Sanborn sheet, classified by colour rule (no training). Repeatable.")
     p.add_argument("--training", help="Training polygons (class, optional year). Needed for imagery epochs.")
     p.add_argument("--validation", help="Independent validation polygons (same schema).")
-    p.add_argument("--boundary", help="Study-area polygon file. Omit to fetch City + Township from TIGER.")
+    p.add_argument("--boundary", help="Study-area polygon file. Omit to fetch from TIGER.")
+    p.add_argument("--extent", choices=["both", "city"], default="both",
+                   help="Without --boundary: both = city + township, city = city boundary only.")
     p.add_argument("--crs", default=DEFAULT_CRS, help="Working CRS (default UTM 16N).")
     p.add_argument("--resolution", type=float, default=2.0, help="Pixel size in metres on the common grid.")
     p.add_argument("--min-patch-m2", type=float, default=100.0, help="Drop built-up patches smaller than this.")
