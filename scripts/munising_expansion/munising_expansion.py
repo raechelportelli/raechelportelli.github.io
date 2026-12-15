@@ -89,6 +89,7 @@ DEFAULT_CRS = "EPSG:32616"  # UTM zone 16N, covers Munising
 NAIP_STAC_URL = "https://earth-search.aws.element84.com/v1"
 NAIP_COLLECTION = "naip"
 NOT_BUILT, BUILT, NODATA = 0, 1, 255
+SANBORN_MIN_BUILT_SHARE = 0.25  # share of a grid cell's sheet area that must be building fill
 
 
 @dataclass
@@ -382,6 +383,64 @@ def clean_mask(pred: np.ndarray, res: float, min_patch_m2: float) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# Sanborn fire-insurance sheets (colour rule, no training needed)
+# ---------------------------------------------------------------------------
+
+def sanborn_masks(path: str, grid: Grid) -> tuple[np.ndarray, np.ndarray]:
+    """Built-up from a coloured Sanborn sheet.
+
+    Building fills are tinted (yellow, pink, green). Paper, lot lines, and text are
+    near-neutral or dark, and the black background is very dark. The rule:
+    saturation > 0.12, brightness > 140, and a channel spread > 25. A grid cell is
+    built if building fill covers at least SANBORN_MIN_BUILT_SHARE of its sheet area.
+    Returns (built_mask, observed) on the grid.
+    """
+    from rasterio.warp import reproject
+
+    with rasterio.open(path) as ds:
+        rgb = ds.read([1, 2, 3]).astype(np.int16)
+        src_tf, src_crs = ds.transform, ds.crs
+    mx, mn = rgb.max(0), rgb.min(0)
+    sat = (mx - mn) / np.maximum(mx, 1)
+    sheet = ndimage.binary_opening(mx > 30, iterations=3)
+    sheet = ndimage.binary_erosion(sheet, iterations=5)  # drop the sheet edge
+    fill = (sat > 0.12) & (mx > 140) & ((mx - mn) > 25) & sheet
+    fill = ndimage.binary_closing(fill, iterations=3)
+    fill = ndimage.binary_fill_holes(fill)
+    fill = ndimage.binary_opening(fill, iterations=2) & sheet
+
+    def to_grid(arr):
+        out = np.zeros(grid.shape, np.float32)
+        reproject(
+            arr.astype(np.float32), out,
+            src_transform=src_tf, src_crs=src_crs,
+            dst_transform=grid.transform, dst_crs=grid.crs,
+            resampling=Resampling.average,
+        )
+        return out
+
+    sheet_frac = to_grid(sheet)
+    fill_frac = to_grid(fill)
+    observed = (sheet_frac >= 0.5) & grid.inside
+    built_share = fill_frac / np.maximum(sheet_frac, 1e-6)
+    built = observed & (built_share >= SANBORN_MIN_BUILT_SHARE)
+    return built, observed
+
+
+def sanborn_epoch(path: str, grid: Grid):
+    built, observed = sanborn_masks(path, grid)
+    masks = np.full(grid.shape, NODATA, np.uint8)
+    masks[observed] = NOT_BUILT
+    masks[built] = BUILT
+    metrics = {
+        "method": "Sanborn colour rule (no training data)",
+        "observed_ha": round(float(observed.sum() * grid.res**2 / 1e4), 2),
+    }
+    print(f"[sanborn] observed {metrics['observed_ha']} ha, built {built.sum() * grid.res**2 / 1e4:.2f} ha")
+    return masks, observed, metrics
+
+
+# ---------------------------------------------------------------------------
 # Outputs
 # ---------------------------------------------------------------------------
 
@@ -403,6 +462,12 @@ def write_raster(path: Path, arr: np.ndarray, grid: Grid, nodata=NODATA) -> None
 
 
 def expansion_categories(masks: dict, observed: dict, years: list, grid: Grid) -> tuple[np.ndarray, np.ndarray]:
+    """Code = index of the earliest epoch in which a pixel was built-up (1 = earliest epoch).
+
+    Coverage differs by epoch (a Sanborn sheet covers a few hectares, a frame about 2 km2),
+    so a code means "first built-up detected in this epoch", not "new since the last epoch".
+    Use observed_<year> coverage to judge whether an earlier epoch could have seen it.
+    """
     first = np.zeros(grid.shape, np.uint8)
     for i in reversed(range(len(years))):  # earliest epoch written last, so it wins
         first[masks[years[i]] == BUILT] = i + 1
@@ -426,8 +491,8 @@ def category_label(code: int, years: list) -> str:
     if code == 0:
         return "Not built-up in any observed epoch"
     if code == 1:
-        return f"Built-up by {years[0]} (earliest epoch)"
-    return f"New built-up by {years[code - 1]} (not built-up in {years[code - 2]})"
+        return f"Built-up at earliest epoch ({years[0]})"
+    return f"First built-up detected in {years[code - 1]}"
 
 
 def write_zones(cat: np.ndarray, years: list, grid: Grid, path: Path) -> None:
@@ -551,8 +616,15 @@ def run(args) -> None:
 
     boundary = load_boundary(args.boundary)
     grid = make_grid(boundary, args.resolution, args.crs)
-    training = load_samples(args.training, grid.crs)
+    training = load_samples(args.training, grid.crs) if args.training else None
     validation = load_samples(args.validation, grid.crs) if args.validation else None
+
+    sanborn: dict[int, str] = {}
+    for spec in args.sanborn:
+        year, _, path = spec.partition("=")
+        if not path:
+            raise ValueError(f"--sanborn must look like YEAR=PATH, got {spec!r}")
+        sanborn[int(year)] = path
 
     epochs: dict[int, list[str]] = {}
     for spec in args.source:
@@ -566,15 +638,20 @@ def run(args) -> None:
             hrefs = naip_hrefs(y, bounds)
             if hrefs:
                 epochs.setdefault(y, []).extend(hrefs)
-    if not epochs:
-        raise ValueError("No epochs. Give --source and/or --naip.")
+    if not epochs and not sanborn:
+        raise ValueError("No epochs. Give --source, --naip, and/or --sanborn.")
+    if epochs and training is None:
+        raise ValueError("Imagery epochs need --training polygons.")
 
-    years = sorted(epochs)
+    years = sorted(set(epochs) | set(sanborn))
     print(f"Epochs: {years}")
 
     masks, observed, metrics = {}, {}, {}
     for y in years:
-        m, valid, met = process_epoch(y, epochs[y], grid, training, validation, args, rng)
+        if y in sanborn:
+            m, valid, met = sanborn_epoch(sanborn[y], grid)
+        else:
+            m, valid, met = process_epoch(y, epochs[y], grid, training, validation, args, rng)
         masks[y], observed[y], metrics[y] = m, valid, met
         write_raster(out / f"built_{y}.tif", m, grid)
 
@@ -602,7 +679,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="Georeferenced historical image. Repeat per epoch, e.g. --source 1930=scans/1930.tif")
     p.add_argument("--naip", metavar="YEARS",
                    help="Comma-separated NAIP years to pull from Earth Search, e.g. 2004,2009,2015,2019,2023")
-    p.add_argument("--training", required=True, help="Training polygons (class, optional year).")
+    p.add_argument("--sanborn", action="append", default=[], metavar="YEAR=PATH",
+                   help="Coloured Sanborn sheet, classified by colour rule (no training). Repeatable.")
+    p.add_argument("--training", help="Training polygons (class, optional year). Needed for imagery epochs.")
     p.add_argument("--validation", help="Independent validation polygons (same schema).")
     p.add_argument("--boundary", help="Study-area polygon file. Omit to fetch City + Township from TIGER.")
     p.add_argument("--crs", default=DEFAULT_CRS, help="Working CRS (default UTM 16N).")
