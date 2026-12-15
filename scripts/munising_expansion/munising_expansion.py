@@ -252,7 +252,7 @@ def local_stats(values: np.ndarray, valid_f: np.ndarray, size: int) -> tuple[np.
     return mean, std
 
 
-def make_features(img: np.ndarray, valid: np.ndarray, res: float) -> np.ndarray:
+def make_features(img: np.ndarray, valid: np.ndarray, res: float, mode: str = "full") -> np.ndarray:
     """Return (rows, cols, n_features) float32. Window sizes are in pixels."""
     nb = img.shape[0]
     if nb >= 4:  # RGB + NIR (NAIP ordering)
@@ -271,7 +271,10 @@ def make_features(img: np.ndarray, valid: np.ndarray, res: float) -> np.ndarray:
     mean_coarse, std_coarse = local_stats(bright, valid_f, 9)  # about 9 pixels: context
     grad = ndimage.gaussian_gradient_magnitude(bright, sigma=1.0)
 
-    feats = [bright, mean_coarse, std_fine, std_coarse, grad]
+    if mode == "brightness":
+        feats = [bright]  # no texture: tests whether canopy texture drives false built-up
+    else:
+        feats = [bright, mean_coarse, std_fine, std_coarse, grad]
     if ndvi is not None:
         feats.append(np.where(valid, ndvi, 0).astype(np.float32))
     X = np.stack(feats, axis=-1).astype(np.float32)
@@ -607,7 +610,7 @@ def process_epoch(year, sources, grid, training, validation, args, rng):
     if cover < 0.9:
         print(f"[{year}] WARNING: less than 90% coverage; unobserved pixels will be no data.")
 
-    X = make_features(img, valid, grid.res)
+    X = make_features(img, valid, grid.res, args.features)
     train_lab = rasterize_labels(training, year, grid)
     if train_lab is None:
         raise RuntimeError(f"[{year}] no training polygons for this epoch (check the 'year' field)")
@@ -701,6 +704,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--min-patch-m2", type=float, default=100.0, help="Drop built-up patches smaller than this.")
     p.add_argument("--samples", type=int, default=20000, help="Max training pixels per class per epoch.")
     p.add_argument("--trees", type=int, default=200, help="Random Forest trees.")
+    p.add_argument("--features", choices=["full", "brightness"], default="full",
+                   help="full: brightness, texture, gradient. brightness: stretched brightness only.")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="munising_expansion_outputs")
     return p.parse_args(argv)
